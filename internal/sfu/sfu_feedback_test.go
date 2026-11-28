@@ -723,8 +723,12 @@ func TestRemoveWaitsForFlushOnEveryCall(t *testing.T) {
 	go func() { remove(); close(first) }()
 	second := make(chan struct{})
 	go func() { remove(); close(second) }()
-	// Both calls must stay parked until the gated writer lets the flush finish.
+	// Both calls must stay parked until the gated writer lets the flush
+	// finish. Watch both channels: the goroutines may run in either order, so
+	// either one could be the caller that finds the map entry already gone.
 	select {
+	case <-first:
+		t.Fatal("a remove returned while the flush was still blocked")
 	case <-second:
 		t.Fatal("a repeated remove returned while the flush was still blocked")
 	case <-time.After(50 * time.Millisecond):
