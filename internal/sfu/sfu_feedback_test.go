@@ -12,6 +12,15 @@ package sfu
 //
 // TestReliableSinkGetsEveryPacket: a reliable sink (recording) must receive
 // every packet in order even while realtime sinks overflow and drop.
+//
+// TestRealtimeSinkDropsOldestOnOverflow: a realtime sink past its queue
+// capacity drops the oldest packets and keeps the newest — forced
+// deterministically with a gated writer, not by racing a stall against the
+// queue depth.
+//
+// TestReliableSinkWritesPacketAdmittedDuringShutdown: a reliable push admitted
+// while the queue is full must survive a shutdown that starts before it
+// enqueues.
 
 import (
 	"bytes"
@@ -408,7 +417,7 @@ func TestReliableSinkGetsEveryPacket(t *testing.T) {
 		t.Fatalf("reliable sink saw %d sequence gaps: order/continuity broken", reliable.gaps.Load())
 	}
 	if slow.n.Load() >= int64(want) {
-		t.Logf("note: realtime sink kept up (%d writes); drop path not exercised this run", slow.n.Load())
+		t.Logf("note: realtime sink kept up (%d writes); drop-oldest is covered deterministically by TestRealtimeSinkDropsOldestOnOverflow", slow.n.Load())
 	}
 }
 
@@ -427,6 +436,92 @@ func stableStats(t *testing.T, f *Forwarder) uint64 {
 	}
 	t.Fatalf("forwarder stats never settled (last packets=%d)", prev)
 	return prev
+}
+
+// gateSink holds its first write until released, then records every sequence
+// number in order. It parks the writer goroutine at an exact point instead of
+// racing a sleep against the queue.
+type gateSink struct {
+	entered chan struct{} // closed when the first write starts
+	release chan struct{} // closed to let writes through
+	once    sync.Once
+	mu      sync.Mutex
+	seqs    []uint16
+}
+
+func newGateSink() *gateSink {
+	return &gateSink{entered: make(chan struct{}), release: make(chan struct{})}
+}
+
+func (g *gateSink) WriteRTP(p *rtp.Packet) error {
+	g.once.Do(func() { close(g.entered) })
+	<-g.release
+	g.mu.Lock()
+	g.seqs = append(g.seqs, p.SequenceNumber)
+	g.mu.Unlock()
+	return nil
+}
+
+func (g *gateSink) count() int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return len(g.seqs)
+}
+
+func (g *gateSink) recorded() []uint16 {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return append([]uint16(nil), g.seqs...)
+}
+
+// waitFor polls cond until it holds or the deadline passes.
+func waitFor(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.After(5 * time.Second)
+	for !cond() {
+		select {
+		case <-deadline:
+			t.Fatalf("timed out waiting for %s", what)
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
+}
+
+// testPacket is a minimal RTP packet carrying just a sequence number.
+func testPacket(seq uint16) *rtp.Packet {
+	return &rtp.Packet{Header: rtp.Header{Version: 2, SequenceNumber: seq}, Payload: []byte{0xAB}}
+}
+
+// TestRealtimeSinkDropsOldestOnOverflow forces a realtime queue past its
+// capacity with a gated writer, so the drop-oldest path must run: the sink
+// receives the packet it held plus the newest realtimeQueueDepth packets, and
+// the dropped ones are exactly the oldest.
+func TestRealtimeSinkDropsOldestOnOverflow(t *testing.T) {
+	const overflow = 44 // pushes beyond capacity, each dropping the oldest
+	sink := newGateSink()
+	sq := newSinkQueue(sink, false, nil, "rt-overflow")
+
+	sq.push(testPacket(1))
+	<-sink.entered // the writer holds packet 1; the queue is empty
+	total := 1 + realtimeQueueDepth + overflow
+	for seq := 2; seq <= total; seq++ {
+		sq.push(testPacket(uint16(seq))) // realtime pushes never block
+	}
+	close(sink.release)
+
+	waitFor(t, "gated realtime sink to drain", func() bool { return sink.count() == 1+realtimeQueueDepth })
+	sq.shutdown()
+	<-sq.done
+
+	seqs := sink.recorded()
+	if seqs[0] != 1 {
+		t.Fatalf("first write = seq %d, want the held packet 1", seqs[0])
+	}
+	for i := 1; i < len(seqs); i++ {
+		if want := uint16(2 + overflow + i - 1); seqs[i] != want {
+			t.Fatalf("write %d = seq %d, want %d: the queue must keep the newest packets and drop the oldest", i, seqs[i], want)
+		}
+	}
 }
 
 // slowCountSink writes slowly and counts what it wrote.
@@ -479,6 +574,61 @@ func TestReliableSinkKeepsTailUnderConcurrentRemove(t *testing.T) {
 		if got, want := sink.n.Load(), sq.enqueued.Load(); got != want {
 			t.Fatalf("iteration %d: reliable sink wrote %d packets, queue accepted %d: the tail was lost or duplicated", i, got, want)
 		}
+	}
+}
+
+// TestReliableSinkWritesPacketAdmittedDuringShutdown pins the exact window
+// TestReliableSinkKeepsTailUnderConcurrentRemove can only hit by chance: a push
+// admitted (inflight) while the queue is full, still blocked on the channel
+// when shutdown starts, must be written and counted before done closes.
+func TestReliableSinkWritesPacketAdmittedDuringShutdown(t *testing.T) {
+	var logs bytes.Buffer
+	sink := newGateSink()
+	sq := newSinkQueue(sink, true, slog.New(slog.NewTextHandler(&logs, nil)), "tail-blocked")
+
+	sq.push(testPacket(1))
+	<-sink.entered // the writer holds packet 1; the queue is empty
+	for seq := 2; seq <= reliableQueueDepth+1; seq++ {
+		sq.push(testPacket(uint16(seq))) // fills the channel to capacity
+	}
+
+	// This push is admitted but cannot enqueue until the flush frees room.
+	blocked := reliableQueueDepth + 2
+	pushed := make(chan struct{})
+	go func() {
+		sq.push(testPacket(uint16(blocked)))
+		close(pushed)
+	}()
+	waitFor(t, "the last push to be admitted", func() bool {
+		sq.mu.Lock()
+		defer sq.mu.Unlock()
+		return sq.inflight == 1
+	})
+	if got := sq.enqueued.Load(); got != int64(reliableQueueDepth+1) {
+		t.Fatalf("enqueued = %d before shutdown, want %d: the blocked push must not be counted yet", got, reliableQueueDepth+1)
+	}
+
+	sq.shutdown()
+	close(sink.release)
+	<-sq.done
+	<-pushed
+
+	seqs := sink.recorded()
+	if len(seqs) != blocked {
+		t.Fatalf("reliable sink wrote %d packets, want %d: the packet admitted during shutdown was lost", len(seqs), blocked)
+	}
+	for i, seq := range seqs {
+		if seq != uint16(i+1) {
+			t.Fatalf("write %d = seq %d, want %d: order broken", i, seq, i+1)
+		}
+	}
+	if got := sq.enqueued.Load(); got != int64(blocked) {
+		t.Fatalf("enqueued = %d after shutdown, want %d", got, blocked)
+	}
+	// The full queue must have been hit for real, or the blocked-push window
+	// above was never exercised.
+	if !strings.Contains(logs.String(), "queue full") {
+		t.Fatalf("full-queue warning missing; the test did not reach the blocked-push path: %q", logs.String())
 	}
 }
 

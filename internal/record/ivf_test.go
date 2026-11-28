@@ -496,6 +496,9 @@ func TestSizeParsersTruncatedNoPanic(t *testing.T) {
 	av1 := obu(1, false, true, av1SeqFull(1920, 1080))
 	// Every proper prefix must be rejected without panicking; the size fields
 	// sit at the end of the header, so no truncated prefix can yield a size.
+	// For AV1 the OBU length check dominates this loop, so it never reaches
+	// av1SeqSize itself — TestAV1TruncatedSeqHeaderNeverYieldsWrongSize covers
+	// the inner parser with re-wrapped prefixes.
 	for i := 0; i < len(vp9); i++ {
 		if _, _, ok := vp9Size(vp9[:i]); ok {
 			t.Errorf("vp9Size accepted a truncated prefix of %d bytes", i)
@@ -512,6 +515,29 @@ func TestSizeParsersTruncatedNoPanic(t *testing.T) {
 		}
 		if _, _, ok := av1Size(empty); ok {
 			t.Error("av1Size(empty) must not succeed")
+		}
+	}
+}
+
+// TestAV1TruncatedSeqHeaderNeverYieldsWrongSize re-wraps every truncated
+// sequence-header prefix in an OBU with a corrected length field, so the outer
+// parse always succeeds and only av1SeqSize can reject the header. A prefix
+// that still holds every bit the parser reads (e.g. cut inside the unread
+// trailing bit) may legitimately parse — but a truncated header must never
+// yield a wrong size, whatever the bit layout of the builder.
+func TestAV1TruncatedSeqHeaderNeverYieldsWrongSize(t *testing.T) {
+	seq := av1SeqFull(1920, 1080)
+	for i := 0; i < len(seq); i++ {
+		w, h, ok := av1Size(obu(1, false, true, seq[:i]))
+		if ok && (w != 1920 || h != 1080) {
+			t.Errorf("sequence header truncated to %d of %d bytes yielded %dx%d", i, len(seq), w, h)
+		}
+	}
+	// Prefixes too short to reach the size fields in any branch must be
+	// rejected outright, not just parsed to a wrong value.
+	for _, i := range []int{0, 1} {
+		if _, _, ok := av1Size(obu(1, false, true, seq[:i])); ok {
+			t.Errorf("av1Size accepted a %d-byte sequence header", i)
 		}
 	}
 }
