@@ -26,6 +26,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"log/slog"
 	"strings"
 	"sync"
@@ -658,5 +659,107 @@ func TestReliableSinkWriteErrorsAreVisible(t *testing.T) {
 	}
 	if n := strings.Count(logs.String(), "sink write failed"); n != 1 {
 		t.Fatalf("failure logged %d times, want exactly once (first error only): %q", n, logs.String())
+	}
+}
+
+// closedPipeSink fails every write with io.ErrClosedPipe, like a disconnected
+// viewer — or a recording target that went away.
+type closedPipeSink struct{ n atomic.Int64 }
+
+func (s *closedPipeSink) WriteRTP(*rtp.Packet) error {
+	s.n.Add(1)
+	return io.ErrClosedPipe
+}
+
+// TestClosedPipeIsHiddenOnlyForRealtimeSinks: a disconnected viewer is not a
+// failure, but a recording target closing its pipe loses media and must be
+// logged and counted like any other write error.
+func TestClosedPipeIsHiddenOnlyForRealtimeSinks(t *testing.T) {
+	var logs bytes.Buffer
+	log := slog.New(slog.NewTextHandler(&logs, nil))
+
+	rel := newSinkQueue(&closedPipeSink{}, true, log, "cam/rec")
+	rel.push(testPacket(1))
+	rel.shutdown()
+	<-rel.done
+	if got := rel.writeErrs.Load(); got != 1 {
+		t.Fatalf("reliable sink: writeErrs = %d, want 1 (a closed pipe loses recorded media)", got)
+	}
+	if !strings.Contains(logs.String(), "sink write failed") {
+		t.Fatalf("reliable closed pipe not logged: %q", logs.String())
+	}
+
+	logs.Reset()
+	cs := &closedPipeSink{}
+	rt := newSinkQueue(cs, false, log, "viewer")
+	rt.push(testPacket(1))
+	waitFor(t, "realtime write", func() bool { return cs.n.Load() == 1 })
+	rt.shutdown()
+	<-rt.done
+	if got := rt.writeErrs.Load(); got != 0 {
+		t.Fatalf("realtime sink: writeErrs = %d, want 0 (a viewer disconnect is not a failure)", got)
+	}
+	if strings.Contains(logs.String(), "sink write failed") {
+		t.Fatalf("realtime closed pipe must stay quiet: %q", logs.String())
+	}
+}
+
+// TestRemoveWaitsForFlushOnEveryCall: a repeated remove must wait for the
+// reliable flush just like the first one — the caller may close the file after
+// any of them.
+func TestRemoveWaitsForFlushOnEveryCall(t *testing.T) {
+	sink := newGateSink()
+	f := &Forwarder{ID: "v", StreamID: "s"}
+	remove := f.AddReliableSink(sink)
+	f.mu.RLock()
+	sq := f.sinks[1]
+	f.mu.RUnlock()
+
+	sq.push(testPacket(1))
+	<-sink.entered // the writer holds packet 1
+	sq.push(testPacket(2))
+
+	first := make(chan struct{})
+	go func() { remove(); close(first) }()
+	second := make(chan struct{})
+	go func() { remove(); close(second) }()
+	// Both calls must stay parked until the gated writer lets the flush finish.
+	select {
+	case <-second:
+		t.Fatal("a repeated remove returned while the flush was still blocked")
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(sink.release)
+	<-first
+	<-second
+	if got := sink.count(); got != 2 {
+		t.Fatalf("sink wrote %d packets, want 2", got)
+	}
+}
+
+// TestAddSinkAfterForwarderEndStopsWriterAtOnce: run() sweeps only the sinks
+// present when the track ends; a sink registered afterwards must not leak its
+// writer goroutine.
+func TestAddSinkAfterForwarderEndStopsWriterAtOnce(t *testing.T) {
+	f := &Forwarder{ID: "v", StreamID: "s"}
+	f.mu.Lock()
+	f.ended = true // what run()'s defer does when the track ends
+	f.mu.Unlock()
+
+	sink := &seqSink{}
+	remove := f.AddReliableSink(sink)
+	f.mu.RLock()
+	sq := f.sinks[1]
+	f.mu.RUnlock()
+
+	select {
+	case <-sq.done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("writer of a sink added after the forwarder ended was never stopped")
+	}
+	sq.push(testPacket(1)) // after done a push is a no-op
+	remove()               // and remove returns immediately
+	if got := sink.n.Load(); got != 0 {
+		t.Fatalf("sink received %d packets after the forwarder ended", got)
 	}
 }

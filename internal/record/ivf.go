@@ -256,6 +256,10 @@ func vp9Size(b []byte) (uint16, uint16, bool) {
 		}
 	} else if profile == 1 || profile == 3 {
 		r.bits(1) // SRGB implies 4:4:4, but a reserved_zero bit is still signalled
+	} else {
+		// SRGB is only valid in profiles 1 and 3; in 0/2 the bitstream is
+		// malformed and the following bits are not a frame size.
+		return 0, 0, false
 	}
 	w, h := r.bits(16)+1, r.bits(16)+1 // frame_width_minus_1, frame_height_minus_1
 	if !r.ok || w > 65535 || h > 65535 {

@@ -542,6 +542,23 @@ func TestAV1TruncatedSeqHeaderNeverYieldsWrongSize(t *testing.T) {
 	}
 }
 
+// TestVP9SizeRejectsSRGBOutsideProfiles13: the VP9 bitstream spec allows SRGB
+// only in profiles 1 and 3. In profiles 0/2 that color space marks a malformed
+// header, and the bits after it must not be mistaken for a frame size.
+func TestVP9SizeRejectsSRGBOutsideProfiles13(t *testing.T) {
+	for _, profile := range []int{0, 2} {
+		if _, _, ok := vp9Size(vp9Keyframe(profile, 7, 1280, 720)); ok {
+			t.Errorf("vp9Size accepted SRGB in profile %d", profile)
+		}
+	}
+	for _, profile := range []int{1, 3} {
+		w, h, ok := vp9Size(vp9Keyframe(profile, 7, 1280, 720))
+		if !ok || w != 1280 || h != 720 {
+			t.Errorf("vp9Size SRGB profile %d = %dx%d, %v; want 1280x720, true", profile, w, h, ok)
+		}
+	}
+}
+
 func TestLEB128RejectsOverlongEncoding(t *testing.T) {
 	// Nine bytes where the first eight all carry the continuation bit: the AV1
 	// OBU size field is malformed and must be rejected, not silently accepted.

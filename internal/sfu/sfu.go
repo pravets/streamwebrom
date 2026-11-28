@@ -315,11 +315,13 @@ func (s *sinkQueue) flush() {
 }
 
 // write hands one packet to the sink. Failures are logged once per sink (a
-// broken disk must not stay invisible) and only counted afterwards; a closed
-// pipe is a normal viewer disconnect, not a failure worth a log line.
+// broken disk must not stay invisible) and only counted afterwards. A closed
+// pipe is a normal viewer disconnect for a realtime sink, but for a reliable
+// (recording) sink it means the target is gone and the packet is lost — that
+// must be as visible as any other write failure.
 func (s *sinkQueue) write(p *rtp.Packet) {
 	err := s.w.WriteRTP(p)
-	if err == nil || errors.Is(err, io.ErrClosedPipe) {
+	if err == nil || (!s.reliable && errors.Is(err, io.ErrClosedPipe)) {
 		return
 	}
 	if n := s.writeErrs.Add(1); n == 1 {
@@ -398,6 +400,7 @@ type Forwarder struct {
 	mu      sync.RWMutex
 	sinks   map[uint64]*sinkQueue
 	nextID  uint64
+	ended   bool // guarded by mu: run() finished; new sinks are stopped at once
 	packets atomic.Uint64
 	bytes   atomic.Uint64
 }
@@ -416,6 +419,11 @@ func (f *Forwarder) AddReliableSink(s Sink) (remove func()) { return f.addSink(s
 func (f *Forwarder) addSink(s Sink, reliable bool) (remove func()) {
 	sq := newSinkQueue(s, reliable, f.log, fmt.Sprintf("%s/%s", f.StreamID, f.ID))
 	f.mu.Lock()
+	if f.ended {
+		// run() already swept its sinks, so no packets will ever arrive:
+		// stop this writer now instead of leaking its goroutine until remove.
+		sq.shutdown()
+	}
 	f.nextID++
 	id := f.nextID
 	if f.sinks == nil {
@@ -426,16 +434,15 @@ func (f *Forwarder) addSink(s Sink, reliable bool) (remove func()) {
 	f.RequestKeyframe()
 	return func() {
 		f.mu.Lock()
-		entry, ok := f.sinks[id]
 		delete(f.sinks, id)
 		f.mu.Unlock()
-		if ok {
-			entry.shutdown()
-			// A realtime writer returns immediately; a reliable one flushes
-			// its queue before done closes, so the caller can close the file
-			// without truncating the recording.
-			<-entry.done
-		}
+		// shutdown is idempotent and done closes exactly once, so every call
+		// waits for the flush — not just the one that found the map entry. A
+		// realtime writer returns immediately; a reliable one flushes its
+		// queue before done closes, so the caller can close the file without
+		// truncating the recording.
+		sq.shutdown()
+		<-sq.done
 	}
 }
 
@@ -462,14 +469,17 @@ func (f *Forwarder) run(log *slog.Logger) {
 	pkt := &rtp.Packet{}
 	var snapshot []*sinkQueue
 	// When the read loop ends, tell every sink writer to stop so no goroutine
-	// outlives the forwarder. This does not wait: remove() is what waits for a
-	// reliable sink to finish flushing before the caller closes its file.
+	// outlives the forwarder, and mark the forwarder ended so a sink added
+	// later is stopped at once (addSink checks the mark under the same lock).
+	// This does not wait: remove() is what waits for a reliable sink to
+	// finish flushing before the caller closes its file.
 	defer func() {
-		f.mu.RLock()
+		f.mu.Lock()
+		f.ended = true
 		for _, s := range f.sinks {
 			s.shutdown()
 		}
-		f.mu.RUnlock()
+		f.mu.Unlock()
 	}()
 	for {
 		n, _, err := f.remote.Read(buf)
@@ -491,6 +501,11 @@ func (f *Forwarder) run(log *slog.Logger) {
 		// before handing the packet to asynchronous sink writers.
 		clone := pkt.Clone()
 		f.mu.RLock()
+		// Reslicing alone would pin queues removed since the last packet (and
+		// their undelivered media) until the track ends; nil them out first.
+		for i := range snapshot {
+			snapshot[i] = nil
+		}
 		snapshot = snapshot[:0]
 		for _, s := range f.sinks {
 			snapshot = append(snapshot, s)
