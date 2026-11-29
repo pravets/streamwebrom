@@ -54,6 +54,8 @@ func TestScrubSecrets(t *testing.T) {
 		// token form here.
 		{"srt://x?passphrase=topsecret", "srt://x/***"},
 		{"passphrase=topsecret streamid=sid1", "passphrase=*** streamid=***"},
+		// userinfo may carry a password; only the real host may stay visible.
+		{"rtmp://alice:hunter2@a.example/live/key failed", "rtmp://a.example/*** failed"},
 		{"Non-monotonous DTS in output stream 0:1", "Non-monotonous DTS in output stream 0:1"},
 	}
 	for _, c := range cases {
@@ -113,6 +115,27 @@ func TestDiagnosticsWithEqualsAreLogged(t *testing.T) {
 		if strings.Contains(out, secret) {
 			t.Fatalf("secret %q leaked into the journal: %q", secret, out)
 		}
+	}
+}
+
+// A server may echo the stream key back inside a plain error sentence, where
+// neither a URL nor a key= parameter remains. The session's known destination
+// keys must be masked there too.
+func TestEchoedDestinationKeyIsMasked(t *testing.T) {
+	var buf bytes.Buffer
+	s := &Session{
+		log:     slog.New(slog.NewTextHandler(&buf, nil)),
+		stream:  "program",
+		secrets: destinationSecrets([]Destination{{Name: "yt", URL: "rtmp://a.example/live/secret-key"}}),
+	}
+	s.status.Live = true
+	s.readStats(strings.NewReader("[rtmp @ 0x1] Server error: Stream secret-key is already publishing\n"))
+	out := buf.String()
+	if strings.Contains(out, "secret-key") {
+		t.Fatalf("echoed destination key leaked into the journal: %q", out)
+	}
+	if !strings.Contains(out, "already publishing") {
+		t.Fatalf("failure cause not logged: %q", out)
 	}
 }
 

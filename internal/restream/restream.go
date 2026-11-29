@@ -85,7 +85,8 @@ type Session struct {
 	removes    []func()
 	log        *slog.Logger
 	stream     string
-	destFailed bool // a tee destination failed to open and will not recover
+	secrets    []string // key material of the destinations, masked in stderr logs
+	destFailed bool     // a tee destination failed to open and will not recover
 }
 
 // Status returns a snapshot.
@@ -284,6 +285,7 @@ func Start(ffmpeg string, s *sfu.Stream, dests []Destination, st Settings, log *
 	sess.status = Status{Live: true, Since: time.Now().Unix(), Targets: names}
 	sess.log = log
 	sess.stream = s.ID
+	sess.secrets = destinationSecrets(dests)
 	go sess.readStats(stderr)
 	go func() {
 		err := cmd.Wait()
@@ -345,7 +347,7 @@ func (s *Session) readStats(r io.Reader) {
 			// "[f=flv:onfail=ignore]" or an srt URL with "?streamid=abc" -
 			// and dropping them hid the reason a destination failed. Log them
 			// scrubbed and show the studio a generic indicator.
-			log.Info("ffmpeg stderr", "stream", s.stream, "line", scrubSecrets(line))
+			log.Info("ffmpeg stderr", "stream", s.stream, "line", s.scrubLine(line))
 			s.mu.Lock()
 			if s.status.Live {
 				// A line still in the pipe after cmd.Wait must not overwrite
@@ -378,11 +380,11 @@ func (s *Session) readStats(r io.Reader) {
 
 // secretURL matches destination URLs (which embed stream keys in the path or
 // query) and secretKV matches key/password style parameters inside ffmpeg
-// diagnostics. The host is captured separately: it names the platform that
-// failed, which is exactly what the journal needs, while everything after it
-// may carry the stream key.
+// diagnostics. The host is captured separately - without any userinfo, which
+// may carry a password - because it names the platform that failed, which is
+// exactly what the journal needs, while everything else may carry a secret.
 var (
-	secretURL = regexp.MustCompile(`(?i)\b(rtmps?|srt|rtsp|https?)://([^\s/"'?|]+)([/?][^\s"'|]*)?`)
+	secretURL = regexp.MustCompile(`(?i)\b(rtmps?|srt|rtsp|https?)://(?:[^\s/"'?|]*@)?([^\s/"'?|@]+)([/?][^\s"'|]*)?`)
 	secretKV  = regexp.MustCompile(`(?i)\b(key|streamkey|stream_key|streamid|password|passwd|passphrase|secret|token|auth|signature)=([^\s&"'|]+)`)
 )
 
@@ -402,6 +404,49 @@ func scrubSecrets(line string) string {
 		return sub[1] + "://" + sub[2] + "/***"
 	})
 	return secretKV.ReplaceAllString(line, "$1=***")
+}
+
+// destinationSecrets extracts the key material of the configured
+// destinations: userinfo passwords, long path segments (stream keys) and
+// query values. A server may echo the key back in an error description
+// ("Stream secret-key is already publishing"), where neither the URL shape
+// nor a key= parameter remains for scrubSecrets to catch.
+func destinationSecrets(dests []Destination) []string {
+	var out []string
+	for _, d := range dests {
+		u, err := url.Parse(d.URL)
+		if err != nil {
+			continue
+		}
+		if u.User != nil {
+			if pw, ok := u.User.Password(); ok && pw != "" {
+				out = append(out, pw)
+			}
+		}
+		for _, seg := range strings.Split(strings.Trim(u.Path, "/"), "/") {
+			if len(seg) >= 6 {
+				out = append(out, seg)
+			}
+		}
+		for _, vs := range u.Query() {
+			for _, v := range vs {
+				if v != "" {
+					out = append(out, v)
+				}
+			}
+		}
+	}
+	return out
+}
+
+// scrubLine masks the session's known destination keys and then applies the
+// generic scrubber, so a key echoed back by a server inside a plain sentence
+// does not reach the journal either.
+func (s *Session) scrubLine(line string) string {
+	for _, secret := range s.secrets {
+		line = strings.ReplaceAll(line, secret, "***")
+	}
+	return scrubSecrets(line)
 }
 
 // retryingPhrases announce another attempt on the same destination. libsrt
