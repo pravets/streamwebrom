@@ -36,6 +36,18 @@ jobs:
           ORG_GRADLE_PROJECT_SWR_STORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ORG_GRADLE_PROJECT_SWR_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ORG_GRADLE_PROJECT_SWR_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+      - name: verify release signature
+        if: env.KEYSTORE_B64 != ''
+        run: |
+          # A broken signing setup must fail the job, not silently ship an
+          # unsigned APK under the release name.
+          test -f mobile/android/app/build/outputs/apk/release/app-release.apk
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --print-certs \
+            mobile/android/app/build/outputs/apk/release/app-release.apk
+      - name: note unsigned release
+        if: env.KEYSTORE_B64 == ''
+        run: |
+          echo "::notice::release APK is unsigned: ANDROID_KEYSTORE_* secrets are not set; owners must sign it themselves (see mobile/README)"
       - name: package
         run: |
           mkdir -p dist

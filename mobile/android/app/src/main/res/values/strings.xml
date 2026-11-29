@@ -7,13 +7,15 @@
     <string name="background_on">Segundo plano: activo</string>
     <string name="bg_need_room">Abre tu sala antes de activar el segundo plano</string>
     <string name="bg_need_mic">Activa el micrófono de la sala y concede el permiso antes de habilitar el segundo plano</string>
-    <string name="help">Conecta tu servidor HTTPS. Entra a la sala y activa Segundo plano para mantener audio y conexión al usar otras apps. Android puede pausar la cámara. Para compartir pantalla, usa un navegador compatible.</string>
+    <string name="help">Conecta tu servidor HTTPS. Entra a la sala y activa Segundo plano para mantener audio y conexión al usar otras apps. Android puede pausar la cámara. Para compartir pantalla, usa un navegador compatible. Mantén pulsado el campo de dirección para restablecer la confianza en los certificados.</string>
     <string name="no_browser">No hay un navegador instalado</string>
     <string name="bad_url">Usa una URL HTTPS</string>
     <string name="bg_failed">Android no permitió activar el audio en segundo plano. Inténtalo con la sala visible.</string>
     <string name="restart_notice">La sala se reinició al minimizar sin Segundo plano. Actívalo para mantener audio y conexión.</string>
     <string name="ssl_title">Certificado no confiable</string>
-    <string name="ssl_message">El servidor %1$s presenta un certificado no confiable (p. ej. autofirmado en tu LAN). Continúa solo si reconoces este servidor.</string>
+    <string name="ssl_message">El servidor %1$s presenta un certificado no confiable (p. ej. autofirmado en tu LAN). Huella SHA-256: %2$s. Continúa solo si reconoces este servidor y la huella.</string>
+    <string name="ssl_no_fingerprint">no disponible en este dispositivo</string>
+    <string name="ssl_cleared">Se restableció la confianza en los certificados guardada</string>
     <string name="ssl_continue">Continuar</string>
     <string name="ssl_cancel">Cancelar</string>
 </resources>
