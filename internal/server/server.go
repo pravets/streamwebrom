@@ -51,7 +51,7 @@ type Server struct {
 	probeRate map[string]*rate.Limiter
 	ipConns   map[string]int // open WebSockets per client IP
 
-	// The optional create-token secret is kept only as a hash, and wrong
+	// The configured create-token secret is compared by hash, and wrong
 	// attempts are counted in their own budget so guessing a secret can never
 	// spend the allowance that creates real rooms.
 	createHash [sha256.Size]byte

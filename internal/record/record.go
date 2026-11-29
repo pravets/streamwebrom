@@ -75,7 +75,7 @@ type Recording struct {
 	mu      sync.Mutex
 	writers []*lockedWriter
 	removes []func()
-	taken   map[string]bool     // forwarder IDs already being recorded
+	taken   map[*sfu.Forwarder]bool // forwarder objects already being recorded: TrackRemote.ID is unique only within its MediaStream, so IDs can collide
 	names   map[string]int      // tracks per kind: two cameras need two files
 	source  *sfu.Stream         // source of TracksChanged notifications
 	stop    chan struct{}       // closes the track watcher
@@ -137,7 +137,7 @@ func (r *Recorder) Start(room string, s *sfu.Stream) (*Recording, error) {
 	}
 	started := time.Now()
 	ts := started.Format("20060102-150405.000000000")
-	rec := &Recording{Stream: s.ID, Started: started, taken: map[string]bool{}, names: map[string]int{},
+	rec := &Recording{Stream: s.ID, Started: started, taken: map[*sfu.Forwarder]bool{}, names: map[string]int{},
 		source: s, stop: make(chan struct{}), done: make(chan struct{}), log: r.log()}
 	for _, f := range s.Forwarders() {
 		if err := rec.attach(dir, ts, f); err != nil {
@@ -174,11 +174,11 @@ func (rec *Recording) attach(dir, ts string, f *sfu.Forwarder) error {
 	w, path, err := open(base, f.Codec)
 	if err != nil {
 		if errors.Is(err, errUnsupportedCodec) {
-			rec.taken[f.ID] = true
+			rec.taken[f] = true
 		}
 		return err
 	}
-	rec.taken[f.ID] = true
+	rec.taken[f] = true
 	rec.names[f.Kind.String()]++
 	lw := &lockedWriter{w: w}
 	rec.writers = append(rec.writers, lw)
@@ -205,6 +205,7 @@ func (rec *Recording) trackName(ts string, f *sfu.Forwarder) string {
 // second camera switched on in the middle of a show.
 func (rec *Recording) watchTracks() {
 	defer close(rec.done)
+	changed := rec.source.TracksChanged()
 	for {
 		rec.dock()
 		select {
@@ -212,7 +213,7 @@ func (rec *Recording) watchTracks() {
 			return
 		case <-rec.source.Done():
 			return
-		case <-rec.source.TracksChanged():
+		case <-changed:
 		}
 	}
 }
@@ -223,7 +224,7 @@ func (rec *Recording) dock() {
 	ts := rec.Started.Format("20060102-150405.000000000")
 	for _, f := range rec.source.Forwarders() {
 		rec.mu.Lock()
-		if rec.taken[f.ID] {
+		if rec.taken[f] {
 			rec.mu.Unlock()
 			continue
 		}

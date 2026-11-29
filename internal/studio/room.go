@@ -284,6 +284,7 @@ func (r *Room) addStream(s *sfu.Stream, permit func() bool) bool {
 			return
 		}
 		announced := -1
+		changed := s.TracksChanged()
 		for {
 			if r.Stream(s.ID) != s {
 				return
@@ -298,7 +299,7 @@ func (r *Room) addStream(s *sfu.Stream, permit func() bool) bool {
 				r.broadcast(Msg{Type: kind, Info: &inf, Name: r.label(s)}, "")
 			}
 			select {
-			case <-s.TracksChanged():
+			case <-changed:
 			case <-s.Done():
 				return
 			}

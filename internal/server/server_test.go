@@ -586,20 +586,22 @@ func TestLateTrackIsRecorded(t *testing.T) {
 		t.Fatalf("expected one muxed file, got %v", mkv)
 	}
 	// ffprobe may need a moment on a freshly written file; poll instead of
-	// failing on the first try.
+	// failing on the first try. A missing ffprobe binary skips the test, but
+	// a persistent probe error means a broken mux and must fail it.
+	ffprobe := ffprobeBinary(ff)
+	if _, err := exec.LookPath(ffprobe); err != nil {
+		t.Skipf("ffprobe unavailable: %v", err)
+	}
 	deadline := time.Now().Add(10 * time.Second)
 	for {
-		probe, err := exec.Command(ffprobeBinary(ff), "-v", "error", "-select_streams", "v", "-show_entries", "stream=index", "-of", "csv=p=0", mkv[0]).Output()
+		probe, err := exec.Command(ffprobe, "-v", "error", "-select_streams", "v", "-show_entries", "stream=index", "-of", "csv=p=0", mkv[0]).Output()
 		if err == nil {
 			if n := len(strings.Fields(strings.ReplaceAll(string(probe), ",", "\n"))); n >= 2 {
 				break
 			}
 		}
 		if time.Now().After(deadline) {
-			if err != nil {
-				t.Skipf("ffprobe unavailable: %v", err)
-			}
-			t.Fatalf("expected two video streams in %s, got: %q", mkv[0], probe)
+			t.Fatalf("expected two video streams in %s, got: %q (err: %v)", mkv[0], probe, err)
 		}
 		time.Sleep(200 * time.Millisecond)
 	}
