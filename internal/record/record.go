@@ -68,7 +68,7 @@ func (l *lockedWriter) Close() error {
 // late ones and Stop has to wait for it before closing the files.
 type Recording struct {
 	Stream  string    `json:"stream"`
-	Files   []string  `json:"files"`
+	Files   []string  `json:"files"` // guarded by mu while the recording runs
 	Started time.Time `json:"started"`
 	Output  string    `json:"output,omitempty"`
 
@@ -77,7 +77,7 @@ type Recording struct {
 	removes []func()
 	taken   map[string]bool     // forwarder IDs already being recorded
 	names   map[string]int      // tracks per kind: two cameras need two files
-	seen    *sfu.Stream         // source of TracksChanged notifications
+	source  *sfu.Stream         // source of TracksChanged notifications
 	stop    chan struct{}       // closes the track watcher
 	done    chan struct{}       // the watcher has stopped docking tracks
 	log     *slog.Logger
@@ -93,12 +93,19 @@ type Recorder struct {
 	active map[string]*Recording // key room/stream
 }
 
-// New creates a recorder.
-func New(dir, ffmpeg string) *Recorder {
-	return &Recorder{Dir: dir, FFmpeg: ffmpeg, active: map[string]*Recording{}}
+// New creates a recorder. A nil log falls back to slog.Default().
+func New(dir, ffmpeg string, log *slog.Logger) *Recorder {
+	if log == nil {
+		log = slog.Default()
+	}
+	return &Recorder{Dir: dir, FFmpeg: ffmpeg, Log: log, active: map[string]*Recording{}}
 }
 
 var unsafeChars = regexp.MustCompile(`[^a-zA-Z0-9_-]+`)
+
+// errUnsupportedCodec marks a track we can never write: attach gives up on it
+// instead of retrying on every track notification.
+var errUnsupportedCodec = errors.New("cannot record codec")
 
 // recordedBase matches the kind suffix trackName appends: -video, -audio2...
 var recordedBase = regexp.MustCompile(`-(video|audio)[0-9]*$`)
@@ -128,13 +135,14 @@ func (r *Recorder) Start(room string, s *sfu.Stream) (*Recording, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
 	}
-	ts := time.Now().Format("20060102-150405.000000000")
-	rec := &Recording{Stream: s.ID, Started: time.Now(), taken: map[string]bool{}, names: map[string]int{},
-		seen: s, stop: make(chan struct{}), done: make(chan struct{}), log: r.log()}
+	started := time.Now()
+	ts := started.Format("20060102-150405.000000000")
+	rec := &Recording{Stream: s.ID, Started: started, taken: map[string]bool{}, names: map[string]int{},
+		source: s, stop: make(chan struct{}), done: make(chan struct{}), log: r.log()}
 	for _, f := range s.Forwarders() {
 		if err := rec.attach(dir, ts, f); err != nil {
 			rec.stopAll()
-			return nil, err
+			return nil, fmt.Errorf("start recording %s: %w", key, err)
 		}
 	}
 	if len(rec.writers) == 0 {
@@ -157,14 +165,21 @@ func (r *Recorder) log() *slog.Logger {
 }
 
 // attach opens the file of f and docks the writer onto the forwarder.
-// The caller holds rec.mu.
+// The caller holds rec.mu. The track is marked taken only after open
+// succeeds, so a transient failure (a full disk, say) is retried by the
+// next dock pass instead of losing the track silently; a codec we can
+// never write is marked taken so it is not retried on every notification.
 func (rec *Recording) attach(dir, ts string, f *sfu.Forwarder) error {
-	rec.taken[f.ID] = true
 	base := filepath.Join(dir, rec.trackName(ts, f))
 	w, path, err := open(base, f.Codec)
 	if err != nil {
+		if errors.Is(err, errUnsupportedCodec) {
+			rec.taken[f.ID] = true
+		}
 		return err
 	}
+	rec.taken[f.ID] = true
+	rec.names[f.Kind.String()]++
 	lw := &lockedWriter{w: w}
 	rec.writers = append(rec.writers, lw)
 	rec.Files = append(rec.Files, path)
@@ -172,18 +187,18 @@ func (rec *Recording) attach(dir, ts string, f *sfu.Forwarder) error {
 	return nil
 }
 
-// trackName names one track's file. The first track of a kind keeps the plain
-// <stream>-<ts>-<kind> name every existing path and glob expects; a second
-// camera or screen share gets -video2, -video3 and so on instead of writing
-// two codecs into one file.
+// trackName names one track's file without committing the counter: attach
+// commits names[kind] only after the file is open. The first track of a kind
+// keeps the plain <stream>-<ts>-<kind> name every existing path and glob
+// expects; a second camera or screen share gets -video2, -video3 and so on
+// instead of writing two codecs into one file.
 func (rec *Recording) trackName(ts string, f *sfu.Forwarder) string {
 	kind := f.Kind.String()
-	rec.names[kind]++
-	n := rec.names[kind]
-	if n == 1 {
-		return fmt.Sprintf("%s-%s-%s", SafeName(rec.Stream), ts, kind)
+	name := fmt.Sprintf("%s-%s-%s", SafeName(rec.Stream), ts, kind)
+	if n := rec.names[kind] + 1; n > 1 {
+		name = fmt.Sprintf("%s%d", name, n)
 	}
-	return fmt.Sprintf("%s-%s-%s%d", SafeName(rec.Stream), ts, kind, n)
+	return name
 }
 
 // watchTracks docks the tracks that come up after Start: a screen share or a
@@ -195,9 +210,9 @@ func (rec *Recording) watchTracks() {
 		select {
 		case <-rec.stop:
 			return
-		case <-rec.seen.Done():
+		case <-rec.source.Done():
 			return
-		case <-rec.seen.TracksChanged():
+		case <-rec.source.TracksChanged():
 		}
 	}
 }
@@ -206,7 +221,7 @@ func (rec *Recording) watchTracks() {
 // opened is a warning: one exotic codec must not lose the other tracks.
 func (rec *Recording) dock() {
 	ts := rec.Started.Format("20060102-150405.000000000")
-	for _, f := range rec.seen.Forwarders() {
+	for _, f := range rec.source.Forwarders() {
 		rec.mu.Lock()
 		if rec.taken[f.ID] {
 			rec.mu.Unlock()
@@ -245,7 +260,7 @@ func open(base string, c webrtc.RTPCodecCapability) (rtpWriter, string, error) {
 		w, err := h264writer.New(p)
 		return w, p, err
 	}
-	return nil, "", fmt.Errorf("cannot record codec %s", c.MimeType)
+	return nil, "", fmt.Errorf("%w %s", errUnsupportedCodec, c.MimeType)
 }
 
 func max16(v uint16, d uint16) uint16 {

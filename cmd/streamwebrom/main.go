@@ -189,7 +189,7 @@ func run() error {
 			st := cloudRelay.Status()
 			return &st
 		},
-		StoreDir: filepath.Join(cfg.DataDir, "rooms"), Engine: engine, Recorder: record.New(cfg.DataDir, cfg.FFmpeg), FFmpeg: cfg.FFmpeg, ICE: ice, ICEProvider: defaultICE, LocalICEProvider: localICE,
+		StoreDir: filepath.Join(cfg.DataDir, "rooms"), Engine: engine, Recorder: record.New(cfg.DataDir, cfg.FFmpeg, log), FFmpeg: cfg.FFmpeg, ICE: ice, ICEProvider: defaultICE, LocalICEProvider: localICE,
 		MaxRooms: cfg.MaxRooms, MaxPeers: cfg.MaxPeers, MaxMsgBytes: cfg.MaxMsgBytes,
 		MsgRate: cfg.MsgRate, MsgBurst: cfg.MsgBurst, RoomTTL: cfg.IdleRoomTTL, RejoinGrace: 30 * time.Second,
 		CheckOrigin: server.CheckOrigin(cfg), Logger: log,
