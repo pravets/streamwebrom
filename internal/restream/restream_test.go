@@ -42,15 +42,17 @@ func TestStatsNeverExposeDestinationKeys(t *testing.T) {
 
 func TestScrubSecrets(t *testing.T) {
 	cases := []struct{ in, want string }{
-		{"[tee] Unable to open rtmp://a.example/live/secret-key", "[tee] Unable to open rtmp://***"},
-		{"rtmps://b.example/app/key?password=hunter2 failed", "rtmps://*** failed"},
-		{"srt://c.example:9000?streamid=abc&passphrase=xyz", "srt://***"},
+		// The host stays visible: it names the platform that failed, which is
+		// what the journal needs; the path/query with the key is masked.
+		{"[tee] Unable to open rtmp://a.example/live/secret-key", "[tee] Unable to open rtmp://a.example/***"},
+		{"rtmps://b.example/app/key?password=hunter2 failed", "rtmps://b.example/*** failed"},
+		{"srt://c.example:9000?streamid=abc&passphrase=xyz", "srt://c.example:9000/***"},
 		{"Output url key=abc123 rejected", "Output url key=*** rejected"},
 		// srt credentials are as sensitive as RTMP keys. A URL containing a
 		// space cannot reach ffmpeg at all: Validate rejects it (see
 		// TestDestinationValidate), so the scrubber only has to handle the
 		// token form here.
-		{"srt://x?passphrase=topsecret", "srt://***"},
+		{"srt://x?passphrase=topsecret", "srt://x/***"},
 		{"passphrase=topsecret streamid=sid1", "passphrase=*** streamid=***"},
 		{"Non-monotonous DTS in output stream 0:1", "Non-monotonous DTS in output stream 0:1"},
 	}
@@ -84,7 +86,7 @@ func TestReadStatsLogsScrubbedCause(t *testing.T) {
 		t.Fatalf("indicator: %q", st.LastError)
 	}
 	out := buf.String()
-	if !strings.Contains(out, "ffmpeg stderr") || !strings.Contains(out, "rtmp://***") || strings.Contains(out, "secret-key") {
+	if !strings.Contains(out, "ffmpeg stderr") || !strings.Contains(out, "rtmp://example/***") || strings.Contains(out, "secret-key") {
 		t.Fatalf("journal must carry the scrubbed cause: %q", out)
 	}
 }
@@ -115,12 +117,13 @@ func TestDiagnosticsWithEqualsAreLogged(t *testing.T) {
 }
 
 // Ordinary progress keys that the studio does not display are still progress
-// output, not errors.
+// output, not errors - including keys a future ffmpeg version may add, which
+// the shape-based classifier accepts without an explicit list.
 func TestProgressKeysAreNotDiagnostics(t *testing.T) {
 	var buf bytes.Buffer
 	s := &Session{log: slog.New(slog.NewTextHandler(&buf, nil)), stream: "program"}
 	s.status.Live = true
-	s.readStats(strings.NewReader("frame=42\nfps=30\nstream_0_0_q=28.0\nspeed=1.01x\nbitrate=4000k\nprogress=continue\n"))
+	s.readStats(strings.NewReader("frame=42\nfps=30\nstream_0_0_q=28.0\nspeed=1.01x\nbitrate=4000k\npackets=100\nwall_time_us=123456\nprogress=continue\n"))
 	st := s.Status()
 	if st.LastError != "" {
 		t.Fatalf("progress output raised the error indicator: %q", st.LastError)
@@ -191,6 +194,9 @@ func TestDestinationFailureClassifier(t *testing.T) {
 		// the URL alone is no proof that the destination is lost.
 		"[srt @ 0x6] Connection to srt://dual.example:9000?streamid=x failed (Connection refused), trying next address",
 		"[srt @ 0x6] Connection to srt://dual.example:9001?streamid=x failed (Timeout), trying next address",
+		// A warning that merely quotes the destination URL without a failure
+		// verb must not pin the indicator either.
+		"[flv @ 0x4] Packet corrupt (stream = 0, dts = 51000) while writing rtmp://a.example/live/key",
 	}
 	for _, line := range transient {
 		if destinationFailure(line) {
@@ -210,6 +216,20 @@ func TestRetryWarningDoesNotOutliveProgress(t *testing.T) {
 			"fps=30\nbitrate=4000k\nout_time=00:00:05\nprogress=continue\n"))
 	if st := s.Status(); st.LastError != "" {
 		t.Fatalf("retry warning pinned the indicator: %q", st.LastError)
+	}
+}
+
+// A transient warning that quotes the destination URL without a failure verb
+// is not a lost destination either: progress=continue must clear the
+// indicator, or any warning mentioning the URL would stick for the session.
+func TestURLQuotingWarningDoesNotOutliveProgress(t *testing.T) {
+	s := &Session{log: slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil)), stream: "program"}
+	s.status.Live = true
+	s.readStats(strings.NewReader(
+		"[flv @ 0x4] Packet corrupt (stream = 0, dts = 51000) while writing rtmp://a.example/live/key\n" +
+			"fps=30\nbitrate=4000k\nout_time=00:00:05\nprogress=continue\n"))
+	if st := s.Status(); st.LastError != "" {
+		t.Fatalf("URL-quoting warning pinned the indicator: %q", st.LastError)
 	}
 }
 

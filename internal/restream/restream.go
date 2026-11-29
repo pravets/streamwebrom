@@ -307,16 +307,24 @@ func Start(ffmpeg string, s *sfu.Stream, dests []Destination, st Settings, log *
 	return sess, nil
 }
 
-// progressKey reports whether a "k=v" line came from ffmpeg's -progress stream
-// rather than from its diagnostics. Keys we do not store are still progress
-// output, so they must not be mistaken for errors.
-func progressKey(k string) bool {
-	switch k {
-	case "frame", "fps", "bitrate", "total_size", "out_time_us", "out_time_ms",
-		"out_time", "dup_frames", "drop_frames", "speed", "progress":
-		return true
+// isProgressKey reports whether the part before the first "=" of a stderr
+// line looks like a key from ffmpeg's -progress stream rather than from its
+// diagnostics. Progress keys are bare identifiers ("frame", "out_time_ms"),
+// while diagnostics carry a space, "[" or a quote before the first "=" - the
+// tee muxer's "[f=flv:onfail=ignore]", an srt URL with "?streamid=abc". The
+// shape check keeps future progress keys (packets, wall_time_us, ...) out of
+// the error path instead of enumerating them.
+func isProgressKey(k string) bool {
+	if k == "" {
+		return false
 	}
-	return strings.HasPrefix(k, "stream_") && strings.HasSuffix(k, "_q")
+	for _, r := range k {
+		if !(r == '_' || r == '.' ||
+			'a' <= r && r <= 'z' || 'A' <= r && r <= 'Z' || '0' <= r && r <= '9') {
+			return false
+		}
+	}
+	return true
 }
 
 func (s *Session) readStats(r io.Reader) {
@@ -332,7 +340,7 @@ func (s *Session) readStats(r io.Reader) {
 	for sc.Scan() {
 		line := sc.Text()
 		k, v, ok := strings.Cut(line, "=")
-		if !ok || !progressKey(k) {
+		if !ok || !isProgressKey(k) {
 			// Diagnostics can carry "=" themselves - the tee muxer's
 			// "[f=flv:onfail=ignore]" or an srt URL with "?streamid=abc" -
 			// and dropping them hid the reason a destination failed. Log them
@@ -368,17 +376,31 @@ func (s *Session) readStats(r io.Reader) {
 	}
 }
 
-// secretURL matches destination URLs (which embed stream keys) and secretKV
-// matches key/password style parameters inside ffmpeg diagnostics.
+// secretURL matches destination URLs (which embed stream keys in the path or
+// query) and secretKV matches key/password style parameters inside ffmpeg
+// diagnostics. The host is captured separately: it names the platform that
+// failed, which is exactly what the journal needs, while everything after it
+// may carry the stream key.
 var (
-	secretURL = regexp.MustCompile(`(?i)\b(rtmps?|srt|rtsp|https?)://[^\s"'|]+`)
+	secretURL = regexp.MustCompile(`(?i)\b(rtmps?|srt|rtsp|https?)://([^\s/"'?|]+)([/?][^\s"'|]*)?`)
 	secretKV  = regexp.MustCompile(`(?i)\b(key|streamkey|stream_key|streamid|password|passwd|passphrase|secret|token|auth|signature)=([^\s&"'|]+)`)
 )
 
-// scrubSecrets replaces destination URLs and credential parameters with ***
-// so ffmpeg stderr can be logged without leaking stream keys.
+// scrubSecrets masks the path/query of destination URLs and credential
+// parameters so ffmpeg stderr can be logged without leaking stream keys. The
+// scheme and host stay visible: without them the journal cannot say which
+// platform failed.
 func scrubSecrets(line string) string {
-	line = secretURL.ReplaceAllString(line, "$1://***")
+	line = secretURL.ReplaceAllStringFunc(line, func(u string) string {
+		sub := secretURL.FindStringSubmatch(u)
+		if sub == nil {
+			return u
+		}
+		if sub[3] == "" {
+			return sub[1] + "://" + sub[2]
+		}
+		return sub[1] + "://" + sub[2] + "/***"
+	})
 	return secretKV.ReplaceAllString(line, "$1=***")
 }
 
@@ -392,11 +414,12 @@ var retryingPhrases = []string{"trying next address", "next address", "trying ag
 // alive and tee does not reconnect the excluded slave, so such a failure never
 // recovers on its own: its indicator must stick for the whole session.
 //
-// A URL alone does not prove a failed destination - libsrt warns "Connection to
-// srt://... failed, trying next address" and then succeeds - so a line that
-// announces another attempt stays transient. A warning such as a non-monotonic
-// DTS matches neither the phrases nor a destination URL and stays transient
-// too.
+// The decision is phrase-based: a destination URL alone does not prove a
+// failed destination - libsrt warns "Connection to srt://... failed, trying
+// next address" and then succeeds, and other transient warnings may quote the
+// URL too. So a line that announces another attempt stays transient, and only
+// an explicit failure verb pins the indicator. A warning such as a
+// non-monotonic DTS matches no phrase and stays transient as well.
 func destinationFailure(line string) bool {
 	// Phrases are matched on the line with destinations and credentials
 	// blanked out: a stream key that happens to contain "retrying" must not
@@ -407,12 +430,11 @@ func destinationFailure(line string) bool {
 			return false
 		}
 	}
-	if secretURL.MatchString(line) {
-		return true
-	}
 	for _, phrase := range []string{
 		"unable to open",
 		"cannot open connection",
+		"error opening",
+		"failed to open",
 		"slave muxer",
 		"all tee outputs failed",
 	} {
