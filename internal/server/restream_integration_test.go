@@ -114,12 +114,50 @@ func TestMultistreamToRTMP(t *testing.T) {
 	if err != nil || fi.Size() < 20_000 {
 		t.Fatalf("RTMP output missing or tiny: %v %v", fi, err)
 	}
-	probe, err := exec.Command(strings.TrimSuffix(ff, "ffmpeg")+"ffprobe", "-v", "error", "-show_entries", "stream=codec_name", "-of", "csv=p=0", out).Output()
-	if err == nil {
-		s := string(probe)
-		if !strings.Contains(s, "h264") || !strings.Contains(s, "aac") {
-			t.Fatalf("expected h264+aac in RTMP output, got %q", s)
+	// The generated source is 640x360 and the pipeline must preserve the
+	// raster end to end (issue #16): a downscaled output means the chain
+	// silently degraded the picture. The probe is a hard assertion, not a
+	// best-effort check — ffprobe ships with the required ffmpeg.
+	probeBin, err := exec.LookPath("ffprobe")
+	if err != nil {
+		probeBin = strings.TrimSuffix(ff, "ffmpeg") + "ffprobe"
+	}
+	// key=value output: field order in csv mode is ffprobe's own, not the
+	// requested one, so parse named fields instead of columns.
+	probe, err := exec.Command(probeBin, "-v", "error", "-show_entries", "stream=codec_type,codec_name,width,height", "-of", "default=noprint_wrappers=1", out).Output()
+	if err != nil {
+		t.Fatalf("ffprobe RTMP output: %v", err)
+	}
+	var videoOK, audioOK bool
+	kv := map[string]string{}
+	flush := func() {
+		switch kv["codec_type"] {
+		case "video":
+			videoOK = true
+			if kv["codec_name"] != "h264" {
+				t.Errorf("expected h264 video in RTMP output, got %q", kv["codec_name"])
+			}
+			if kv["width"] != "640" || kv["height"] != "360" {
+				t.Errorf("expected 640x360 video in RTMP output, got %sx%s", kv["width"], kv["height"])
+			}
+		case "audio":
+			audioOK = audioOK || kv["codec_name"] == "aac"
 		}
+		kv = map[string]string{}
+	}
+	for _, ln := range strings.Split(string(probe), "\n") {
+		k, v, ok := strings.Cut(strings.TrimSpace(ln), "=")
+		if !ok {
+			continue
+		}
+		if _, dup := kv[k]; dup {
+			flush() // a repeated key starts the next stream's block
+		}
+		kv[k] = v
+	}
+	flush() // the last stream has no trailing separator
+	if !videoOK || !audioOK {
+		t.Fatalf("expected h264+aac in RTMP output, got %q", string(probe))
 	}
 }
 

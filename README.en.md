@@ -60,7 +60,7 @@ or leave `ffmpeg.exe` next to the executable.
 
 **Installable web app (PWA):** open the studio in Chrome/Edge and use *Install app*; it works on PC and mobile just like VDO.Ninja.
 
-**Android:** the delivery includes a test APK and an unsigned one for distribution. **iPhone/iPad:** SwiftUI/WKWebView project; build the simulator app locally with Xcode, since CI no longer uses a macOS runner. An IPA for devices requires Apple signing. Both clients connect to your HTTPS server. Instructions and limits in [mobile/README.md](mobile/README.md).
+**Android:** the delivery includes an installable test APK and, when signing secrets are configured, a signed installable release APK; the unsigned artifact is for owners to sign themselves, never for direct installation. **iPhone/iPad:** SwiftUI/WKWebView project; build the simulator app locally with Xcode, since CI no longer uses a macOS runner. An IPA for devices requires Apple signing. Both clients connect to your HTTPS server. Instructions and limits in [mobile/README.md](mobile/README.md).
 
 **Before going live:** open `/diagnostics` to check browser, camera/microphone, server connection, ffmpeg and TURN configuration.
 
@@ -107,6 +107,9 @@ WHIP to the reserved ID `program` requires `hostKey`; use `pushKey` for sources 
 | `novideo` · `noaudio` · `muted` · `videomute` | Audio only, video only, enter muted |
 | `screenshare` | Enter with screen sharing |
 | `effects=blur/bg/replace` · `blur` · `bgpreset=green` | Video effect (blur, virtual background, replacement) |
+| `effectfit=contain/cover` | Background or replacement image/video: fits whole with bars, or fills the frame and crops the edges |
+| `deaf` · `deafen` (`=0` turns it off) | Enter without hearing the room; your microphone keeps sending |
+| `landscape=1` (`=0` turns it off) | Keep the phone screen horizontal (locks in fullscreen; a hint on iOS) |
 
 **Output for OBS** `/view?room=R&…#key=VIEWKEY`
 
