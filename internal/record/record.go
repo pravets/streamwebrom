@@ -138,7 +138,7 @@ func (r *Recorder) Start(room string, s *sfu.Stream) (*Recording, error) {
 	started := time.Now()
 	ts := started.Format("20060102-150405.000000000")
 	rec := &Recording{Stream: s.ID, Started: started, taken: map[*sfu.Forwarder]bool{}, names: map[string]int{},
-		source: s, stop: make(chan struct{}), done: make(chan struct{}), log: r.log()}
+		source: s, stop: make(chan struct{}), done: make(chan struct{}), log: r.logger()}
 	for _, f := range s.Forwarders() {
 		if err := rec.attach(dir, ts, f); err != nil {
 			rec.stopAll()
@@ -156,13 +156,6 @@ func (r *Recorder) Start(room string, s *sfu.Stream) (*Recording, error) {
 	s.OnClose(func() { _, _ = r.Stop(room, s.ID) })
 	go rec.watchTracks()
 	return rec, nil
-}
-
-func (r *Recorder) log() *slog.Logger {
-	if r.Log != nil {
-		return r.Log
-	}
-	return slog.Default()
 }
 
 // attach opens the file of f and docks the writer onto the forwarder.
@@ -317,6 +310,8 @@ func (r *Recorder) Stop(room, stream string) (*Recording, error) {
 	}
 	if out, err := r.mux(rec); err == nil {
 		rec.Output = out
+	} else {
+		r.logger().Warn("record: mux failed", "stream", rec.Stream, "err", err)
 	}
 	return rec, nil
 }
@@ -358,6 +353,19 @@ func (r *Recorder) Active(room string) []string {
 	return out
 }
 
+// hasMedia reports whether a track file holds more than its container
+// header: the IVF writer emits its 32-byte header on New, before any frame.
+func hasMedia(path string) bool {
+	fi, err := os.Stat(path)
+	if err != nil {
+		return false
+	}
+	if strings.HasSuffix(path, ".ivf") {
+		return fi.Size() > 32
+	}
+	return fi.Size() > 0
+}
+
 func (r *Recorder) mux(rec *Recording) (string, error) {
 	if r.FFmpeg == "" || len(rec.Files) == 0 {
 		return "", errors.New("no ffmpeg")
@@ -366,14 +374,29 @@ func (r *Recorder) mux(rec *Recording) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	out := strings.TrimSuffix(rec.Files[0], filepath.Ext(rec.Files[0]))
+	// A track docked but never fed (a late H264 camera stopped before its
+	// first SPS) leaves an empty file behind; ffmpeg rejects an input with no
+	// streams and the whole mux would fail, so such files stay on disk but
+	// out of the .mkv.
+	var files []string
+	for _, f := range rec.Files {
+		if hasMedia(f) {
+			files = append(files, f)
+		} else {
+			r.logger().Warn("record: mux skips track with no media", "file", f)
+		}
+	}
+	if len(files) == 0 {
+		return "", errors.New("no track has media")
+	}
+	out := strings.TrimSuffix(files[0], filepath.Ext(files[0]))
 	// Two cameras mux into <stream>-<ts>.mkv, not <stream>-<ts>-video2.mkv.
 	out = recordedBase.ReplaceAllString(out, "") + ".mkv"
 	args := []string{"-hide_banner", "-loglevel", "error", "-y"}
-	for _, f := range rec.Files {
+	for _, f := range files {
 		args = append(args, "-i", f)
 	}
-	for i := range rec.Files {
+	for i := range files {
 		args = append(args, "-map", fmt.Sprint(i))
 	}
 	args = append(args, "-c", "copy", out)
