@@ -354,16 +354,21 @@ func (r *Recorder) Active(room string) []string {
 }
 
 // hasMedia reports whether a track file holds more than its container
-// header: the IVF writer emits its 32-byte header on New, before any frame.
+// headers: the IVF writer emits its 32-byte header on New and the OGG writer
+// its OpusHead/OpusTags pages (~95 bytes), all before the first media packet.
 func hasMedia(path string) bool {
 	fi, err := os.Stat(path)
 	if err != nil {
 		return false
 	}
-	if strings.HasSuffix(path, ".ivf") {
+	switch {
+	case strings.HasSuffix(path, ".ivf"):
 		return fi.Size() > 32
+	case strings.HasSuffix(path, ".ogg"):
+		return fi.Size() > 256
+	default:
+		return fi.Size() > 0
 	}
-	return fi.Size() > 0
 }
 
 func (r *Recorder) mux(rec *Recording) (string, error) {
