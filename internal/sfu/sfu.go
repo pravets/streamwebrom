@@ -539,7 +539,7 @@ type Stream struct {
 	closed        chan struct{}
 	closeOnce     sync.Once
 	onClose       []func()
-	tracksChanged chan struct{}
+	trackSubs     []chan struct{} // one TracksChanged channel per watcher
 	created       time.Time
 }
 
@@ -556,7 +556,7 @@ func (e *Engine) Publish(ctx context.Context, id, owner, kind string, offer webr
 		return nil, nil, err
 	}
 	s := &Stream{ID: id, Owner: owner, Kind: kind, engine: e, pc: pc,
-		Revision: fmt.Sprintf("%016x-%016x", streamSequence.Add(1), time.Now().UnixNano()), tracksChanged: make(chan struct{}, 1),
+		Revision: fmt.Sprintf("%016x-%016x", streamSequence.Add(1), time.Now().UnixNano()),
 		ready: make(chan struct{}), closed: make(chan struct{}), created: time.Now(),
 		expected: countMedia(offer.SDP)}
 	trickle(pc, onICE)
@@ -576,10 +576,7 @@ func (e *Engine) Publish(ctx context.Context, id, owner, kind string, offer webr
 		if n >= s.expected {
 			s.markReady()
 		}
-		select {
-		case s.tracksChanged <- struct{}{}:
-		default:
-		}
+		s.notifyTracksChanged()
 		go f.run(e.log)
 	})
 	pc.OnConnectionStateChange(func(st webrtc.PeerConnectionState) {
@@ -653,8 +650,32 @@ func (s *Stream) markReady() { s.readyOnce.Do(func() { close(s.ready) }) }
 // Ready is closed once the stream's tracks are flowing.
 func (s *Stream) Ready() <-chan struct{} { return s.ready }
 
-// TracksChanged signals that a late RTP track became available after Ready.
-func (s *Stream) TracksChanged() <-chan struct{} { return s.tracksChanged }
+// TracksChanged returns a fresh channel that signals when a late RTP track
+// becomes available after Ready. Every watcher gets its own channel: a single
+// shared channel would make the room and the recorder compete for each
+// notification, and the loser would miss the track. Call it once per watcher
+// and reuse the channel.
+func (s *Stream) TracksChanged() <-chan struct{} {
+	ch := make(chan struct{}, 1)
+	s.mu.Lock()
+	s.trackSubs = append(s.trackSubs, ch)
+	s.mu.Unlock()
+	return ch
+}
+
+// notifyTracksChanged wakes every TracksChanged watcher; a watcher that has
+// not drained its previous notification is not blocked.
+func (s *Stream) notifyTracksChanged() {
+	s.mu.RLock()
+	subs := append([]chan struct{}(nil), s.trackSubs...)
+	s.mu.RUnlock()
+	for _, ch := range subs {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
+	}
+}
 
 // Done is closed when the stream ends.
 func (s *Stream) Done() <-chan struct{} { return s.closed }

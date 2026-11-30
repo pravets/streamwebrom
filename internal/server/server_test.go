@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -55,7 +57,7 @@ func newEnvWith(t *testing.T, mutate func(*config.Config, *studio.Options)) *env
 	dir := t.TempDir()
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
-	opts := studio.Options{StoreDir: filepath.Join(dir, "rooms"), Engine: eng, Recorder: record.New(dir, "ffmpeg"), FFmpeg: "ffmpeg",
+	opts := studio.Options{StoreDir: filepath.Join(dir, "rooms"), Engine: eng, Recorder: record.New(dir, "ffmpeg", nil), FFmpeg: "ffmpeg",
 		MaxRooms: 10, MaxPeers: 8, MaxMsgBytes: 1 << 20, MsgRate: 100, MsgBurst: 100, RoomTTL: time.Minute,
 		CheckOrigin: server.CheckOrigin(cfg), Logger: log}
 	if mutate != nil {
@@ -111,14 +113,22 @@ func (w *wsClient) send(m map[string]any) {
 // expect reads until a message of type typ arrives.
 func (w *wsClient) expect(typ string) studio.Msg {
 	w.t.Helper()
+	return w.expectAny(w.t, typ)
+}
+
+// expectAny reads until a message of one of the given types arrives.
+func (w *wsClient) expectAny(t *testing.T, types ...string) studio.Msg {
+	t.Helper()
 	_ = w.c.SetReadDeadline(time.Now().Add(5 * time.Second))
 	for {
 		var m studio.Msg
 		if err := w.c.ReadJSON(&m); err != nil {
-			w.t.Fatalf("waiting for %q: %v", typ, err)
+			t.Fatalf("waiting for %q: %v", types, err)
 		}
-		if m.Type == typ {
-			return m
+		for _, typ := range types {
+			if m.Type == typ {
+				return m
+			}
 		}
 	}
 }
@@ -294,10 +304,18 @@ func whipPublish(t *testing.T, url, token string) (*webrtc.PeerConnection, *webr
 	if _, err := pc.AddTransceiverFromTrack(track, webrtc.RTPTransceiverInit{Direction: webrtc.RTPTransceiverDirectionSendonly}); err != nil {
 		t.Fatal(err)
 	}
-	offer, _ := pc.CreateOffer(nil)
-	_ = pc.SetLocalDescription(offer)
+	offer, err := pc.CreateOffer(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := pc.SetLocalDescription(offer); err != nil {
+		t.Fatal(err)
+	}
 	<-webrtc.GatheringCompletePromise(pc)
-	req, _ := http.NewRequest("POST", url, strings.NewReader(pc.LocalDescription().SDP))
+	req, err := http.NewRequest("POST", url, strings.NewReader(pc.LocalDescription().SDP))
+	if err != nil {
+		t.Fatal(err)
+	}
 	req.Header.Set("Content-Type", "application/sdp")
 	req.Header.Set("Authorization", "Bearer "+token)
 	res, err := http.DefaultClient.Do(req)
@@ -424,6 +442,211 @@ func TestWHIPtoWHEPandRecording(t *testing.T) {
 	dr.Header.Set("Authorization", "Bearer "+k.ViewKey)
 	if res, _ := http.DefaultClient.Do(dr); res.StatusCode != 200 {
 		t.Fatalf("delete session: %d", res.StatusCode)
+	}
+}
+
+// whipPublishTracks publishes via WHIP with one m-line per track; the caller
+// keeps the connection to switch a track on later.
+func whipPublishTracks(t *testing.T, url, token string, tracks ...webrtc.TrackLocal) *webrtc.PeerConnection {
+	t.Helper()
+	pc, err := webrtc.NewPeerConnection(webrtc.Configuration{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = pc.Close() })
+	for _, tr := range tracks {
+		if _, err := pc.AddTransceiverFromTrack(tr, webrtc.RTPTransceiverInit{Direction: webrtc.RTPTransceiverDirectionSendonly}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	offer, err := pc.CreateOffer(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := pc.SetLocalDescription(offer); err != nil {
+		t.Fatal(err)
+	}
+	<-webrtc.GatheringCompletePromise(pc)
+	req, err := http.NewRequest("POST", url, strings.NewReader(pc.LocalDescription().SDP))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/sdp")
+	req.Header.Set("Authorization", "Bearer "+token)
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	body, _ := io.ReadAll(res.Body)
+	if res.StatusCode != 201 {
+		t.Fatalf("whip: %d %s", res.StatusCode, body)
+	}
+	if err := pc.SetRemoteDescription(webrtc.SessionDescription{Type: webrtc.SDPTypeAnswer, SDP: string(body)}); err != nil {
+		t.Fatal(err)
+	}
+	return pc
+}
+
+// A camera switched on in the middle of a recording is captured too: the
+// track comes up long after the recorder took its snapshot of the stream.
+func TestLateTrackIsRecorded(t *testing.T) {
+	ff, err := exec.LookPath("ffmpeg")
+	if err != nil || testing.Short() {
+		t.Skip("ffmpeg not available")
+	}
+	e := newEnv(t)
+	k := e.createRoom(t, `{"room":"late-room"}`)
+
+	first, err := webrtc.NewTrackLocalStaticRTP(webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeVP8, ClockRate: 90000}, "screen", "late")
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := webrtc.NewTrackLocalStaticRTP(webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeVP8, ClockRate: 90000}, "camera", "late")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Both m-lines are offered; the camera stays empty until the show is
+	// being recorded.
+	pc := whipPublishTracks(t, e.ts.URL+"/whip/late-room/cam", k.PushKey, first, second)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go pumpTrack(ctx, first)
+
+	host := e.dial(t)
+	host.send(map[string]any{"type": "join", "room": "late-room", "role": "host", "key": k.HostKey})
+	host.expect("welcome")
+	// The first track registers asynchronously (OnTrack), so the recorder may
+	// refuse the first attempts with "no tracks yet": retry until it starts
+	// instead of sleeping a fixed time.
+	recDir := filepath.Join(e.dir, "recordings", "late-room")
+	startDeadline := time.Now().Add(15 * time.Second)
+	for {
+		host.send(map[string]any{"type": "record", "action": "start", "stream": "cam"})
+		m := host.expectAny(t, "state", "error")
+		if m.Type == "state" {
+			if len(m.State.Recording) != 1 {
+				t.Fatalf("recording not active: %+v", m.State.Recording)
+			}
+			break
+		}
+		if time.Now().After(startDeadline) {
+			t.Fatalf("record start refused: %s", m.Error)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	// The first track must be flowing into its own file before the camera
+	// comes up, so the late track cannot be mistaken for it.
+	if err := waitFileSize(recDir, "cam-*-video.ivf", 1000, time.Now().Add(15*time.Second)); err != nil {
+		t.Fatalf("first track not recorded: %v", err)
+	}
+
+	camera, err := webrtc.NewTrackLocalStaticRTP(webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeVP8, ClockRate: 90000}, "camera", "late")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var send *webrtc.RTPSender
+	for _, s := range pc.GetSenders() {
+		if s.Track() == second {
+			send = s
+		}
+	}
+	if send == nil {
+		t.Fatal("no sender for the idle camera m-line")
+	}
+	if err := send.ReplaceTrack(camera); err != nil {
+		t.Fatal(err)
+	}
+	go pumpTrack(ctx, camera)
+
+	if err := waitFileSize(recDir, "cam-*-video2.ivf", 1000, time.Now().Add(15*time.Second)); err != nil {
+		t.Fatalf("late track not recorded: %v", err)
+	}
+	host.send(map[string]any{"type": "record", "action": "stop", "stream": "cam"})
+	host.expect("state")
+
+	videos, _ := filepath.Glob(filepath.Join(recDir, "cam-*-video*.ivf"))
+	if len(videos) != 2 {
+		t.Fatalf("expected two video files, got %v", videos)
+	}
+	// The first track keeps the plain <stream>-<ts>-video name every
+	// existing path and glob expects.
+	if plain, _ := filepath.Glob(filepath.Join(recDir, "cam-*-video.ivf")); len(plain) != 1 {
+		t.Fatalf("first track lost its plain name: %v", plain)
+	}
+	for _, f := range videos {
+		if fi, err := os.Stat(f); err != nil || fi.Size() < 1000 {
+			t.Fatalf("recording %s too small: %v %v", f, fi, err)
+		}
+	}
+	// The muxed file keeps the old name and holds both pictures.
+	mkv, _ := filepath.Glob(filepath.Join(recDir, "cam-*.mkv"))
+	if len(mkv) != 1 {
+		t.Fatalf("expected one muxed file, got %v", mkv)
+	}
+	// ffprobe may need a moment on a freshly written file; poll instead of
+	// failing on the first try. A missing ffprobe binary skips the test, but
+	// a persistent probe error means a broken mux and must fail it.
+	ffprobe := ffprobeBinary(ff)
+	if _, err := exec.LookPath(ffprobe); err != nil {
+		t.Skipf("ffprobe unavailable: %v", err)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		probe, err := exec.Command(ffprobe, "-v", "error", "-select_streams", "v", "-show_entries", "stream=index", "-of", "csv=p=0", mkv[0]).Output()
+		if err == nil {
+			if n := len(strings.Fields(strings.ReplaceAll(string(probe), ",", "\n"))); n >= 2 {
+				break
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("expected two video streams in %s, got: %q (err: %v)", mkv[0], probe, err)
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+}
+
+// ffprobeBinary finds ffprobe next to ffmpeg. LookPath keeps the extension the
+// installed ffmpeg has, often upper case on Windows, so ffprobe must share it.
+func ffprobeBinary(ffmpeg string) string {
+	dir, base := filepath.Split(ffmpeg)
+	return filepath.Join(dir, "ffprobe"+filepath.Ext(base))
+}
+
+// waitFileSize polls until a file matching pattern exceeds size bytes: a
+// track is only recorded once its OnTrack fires and its media arrives.
+func waitFileSize(dir, pattern string, size int64, deadline time.Time) error {
+	for {
+		files, _ := filepath.Glob(filepath.Join(dir, pattern))
+		for _, f := range files {
+			if fi, err := os.Stat(f); err == nil && fi.Size() > size {
+				return nil
+			}
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("%s: no file over %d bytes (have %v)", pattern, size, files)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// pumpTrack writes VP8-looking RTP on track until ctx is cancelled.
+func pumpTrack(ctx context.Context, track *webrtc.TrackLocalStaticRTP) {
+	seq := uint16(0)
+	ts := uint32(0)
+	payload := append([]byte{0x10, 0x00, 0x00, 0x9d, 0x01, 0x2a}, bytes.Repeat([]byte{0xAB}, 400)...)
+	t := time.NewTicker(10 * time.Millisecond)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			seq++
+			ts += 3000
+			_ = track.WriteRTP(&rtp.Packet{Header: rtp.Header{Version: 2, Marker: true, SequenceNumber: seq, Timestamp: ts, PayloadType: 96}, Payload: payload})
+		}
 	}
 }
 
